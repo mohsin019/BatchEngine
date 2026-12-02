@@ -18,7 +18,7 @@ try
             Set BATCH_SQL_CONNECTION before running these commands.
 
               init-db
-              worker
+              worker [--service-name <Windows-service-name>]
               submit <workflow.json> [input.json] [submission-key]
               resume <run-id>
               status <run-id> [task-limit]
@@ -29,12 +29,18 @@ try
     var connection = Environment.GetEnvironmentVariable("BATCH_SQL_CONNECTION")
         ?? throw new ArgumentException("Set BATCH_SQL_CONNECTION to the SQL Server database connection string");
 
-    if (args is ["worker"])
+    if (args is ["worker"] or ["worker", "--service-name", _])
     {
+        var serviceName = args.Length == 3 ? args[2] : "BatchEngine";
+        const int maxWindowsServiceNameLength = 80; // ServiceBase.MaxNameLength
+        Protocol.Key(serviceName, "Windows service name", maxWindowsServiceNameLength);
+        if (serviceName.Contains('/') || serviceName.Contains('\\'))
+            throw new ArgumentException("A Windows service name cannot contain a slash or backslash.");
+
         var options = WorkerOptions.Load();
         var store = new Store(connection, $"BatchEngine/{options.Id}", options.PoolSize);
         var builder = Host.CreateApplicationBuilder();
-        builder.Services.AddWindowsService(service => service.ServiceName = "BatchEngine");
+        builder.Services.AddWindowsService(service => service.ServiceName = serviceName);
         builder.Services.Configure<HostOptions>(host =>
             host.ShutdownTimeout = TimeSpan.FromSeconds(options.GraceSeconds + 30));
         builder.Services.AddSingleton(store);

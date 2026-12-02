@@ -1,0 +1,17 @@
+[Unit]
+Description=Batch Engine Worker (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/batch-engine
+ExecStart=/usr/bin/dotnet /opt/batch-engine/BatchEngine.dll worker
+EnvironmentFile=/etc/batch-engine.env
+EnvironmentFile=-/etc/batch-engine/%i.env
+KillMode=mixed
+TimeoutStopSec=160
+
+[Install]
+WantedBy=multi-user.target

@@ -25,6 +25,14 @@ dotnet src/BatchEngine/bin/Debug/net10.0/BatchEngine.dll worker
 
 Use the demo credentials and certificate settings for local Compose runs. For a shared deployment, give the submitter permission to execute batch.Submit and batch.Resume, the front end read access to status views or queries, and the worker permission to execute the dispatch procedures and read the queued submissions. Use an account with DDL permissions for init-db and a TLS-verified connection string for the workers.
 
+## Worker deployment
+
+Run any number of worker instances on a machine and repeat that setup on additional machines. Point every instance at the same batch database using `BATCH_SQL_CONNECTION`. Each machine needs the worker build, the same business plugins and access to the data sources those plugins use. Workers coordinate through SQL Server and do not need inbound connections from each other.
+
+For example, two workers on server A and one on server B can work on the same submitted group. With `BATCH_SLOTS=4` each, they provide twelve execution slots. If one process allows three parallel tasks, workers can share those three tasks across all three instances. The process limit applies across the cluster. Each worker has its own SQL connection pool.
+
+SQL records a worker ID consisting of the node label, the OS process ID and a random startup suffix. The default label is the machine name. Instances on the same host can share that label. Each service supervises its own components, and any eligible worker can reclaim an expired lease.
+
 ## Worker service and recovery
 
 The `worker` command runs a .NET 10 hosted background service. The dispatcher, submission intake, lease renewal, result settlement, lease sweep and each execution slot have independent supervisors inside the service. A supervisor logs the component name, worker ID and exception with its stack trace, then restarts that component with a delay starting at 250 ms and capped at five seconds. Healthy slots keep running during recovery.
@@ -38,11 +46,27 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now batch-engine
 ~~~
 
+For multiple instances on a host, install the template under `/etc/systemd/system/batch-engine@.service`. Each instance reads the common settings and can override them in `/etc/batch-engine/<instance>.env`. [Systemd template](deploy/batch-engine@.service)
+
+~~~sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now batch-engine@one batch-engine@two
+~~~
+
 **Windows Service.** Publish for the machine's architecture and set the service account's connection string and plugin paths in its service environment. For an installation under `C:\BatchEngine`, run these commands from an elevated command prompt.
 
 ~~~bat
 sc.exe create BatchEngine binPath= "C:\BatchEngine\BatchEngine.exe worker" start= auto
 sc.exe start BatchEngine
+~~~
+
+For multiple Windows services on the same host, give each registration its own name and pass that name to `worker --service-name`. They can use the same executable. You can reuse those registration names on another machine.
+
+~~~bat
+sc.exe create BatchEngine-A binPath= "C:\BatchEngine\BatchEngine.exe worker --service-name BatchEngine-A" start= auto
+sc.exe create BatchEngine-B binPath= "C:\BatchEngine\BatchEngine.exe worker --service-name BatchEngine-B" start= auto
+sc.exe start BatchEngine-A
+sc.exe start BatchEngine-B
 ~~~
 
 Installations that used the earlier Windows recovery commands retain those settings. To clear them, select **Take No Action** for each failure on the service’s **Recovery** tab. Engine component recovery is configured in the worker code.
@@ -290,6 +314,7 @@ Handlers receive an IdempotencyKey that is stable across retries. Delivery is at
 
 | Environment variable | Default | Effect |
 | --- | ---: | --- |
+| BATCH_NODE_NAME | Machine name | Label included in each worker ID. |
 | BATCH_SLOTS | 8 | Maximum concurrent attempts on one worker. Compose sets 4. |
 | BATCH_POOL_SIZE | 3 | Maximum SqlClient connections per worker for the engine and shared store. |
 | BATCH_PAGE_SIZE | 200 | Maximum records requested in one fetch page. |

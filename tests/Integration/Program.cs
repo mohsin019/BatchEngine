@@ -322,11 +322,15 @@ async Task GroupApiAsync()
             new { revision = 2, submissionKey = group + "-other" });
         Equal(HttpStatusCode.Conflict, staleRun.StatusCode, "new submissions require the current group revision");
 
-        workers.Add(Worker("integration-a"));
-        workers.Add(Worker("integration-b"));
+        workers.Add(Worker("integration-host", "BatchEngine-A"));
+        workers.Add(Worker("integration-host", "BatchEngine-B"));
         await WaitAsync(async () => await QueryAsync<int>("""
             SELECT COUNT(*) FROM batch.ProcessProgress WHERE RunId=@Run AND ProcessKey='first' AND RunningTasks=2
             """, run) == 1);
+        Equal(2, await QueryAsync<int>("""
+            SELECT COUNT(DISTINCT WorkerId) FROM batch.TaskStatus WHERE RunId=@Run AND Status='Running'
+                AND ProcessKey='first' AND WorkerId LIKE 'integration-host/%'
+            """, run), "two instances with one host label own distinct simultaneous task leases");
         var status = await client.GetFromJsonAsync<JsonElement>($"/api/runs/{run}");
         Equal(group, status.GetProperty("GroupKey").GetString(), "run references the submitted group");
         Equal(2L, status.GetProperty("GroupRevision").GetInt64(), "run keeps the submitted revision");
@@ -872,9 +876,14 @@ ProcessStartInfo StartInfo(string command)
     return start;
 }
 
-Process Worker(string name)
+Process Worker(string name, string? serviceName = null)
 {
     var start = StartInfo("worker");
+    if (serviceName is not null)
+    {
+        start.ArgumentList.Add("--service-name");
+        start.ArgumentList.Add(serviceName);
+    }
     start.Environment["BATCH_NODE_NAME"] = name;
     return Process.Start(start)!;
 }
