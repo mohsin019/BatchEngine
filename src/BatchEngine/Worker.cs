@@ -1,7 +1,6 @@
-using System.Diagnostics;
 using System.Text;
 using System.Threading.Channels;
-using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
 namespace BatchEngine;
 
@@ -34,206 +33,282 @@ internal sealed record WorkerOptions(
     }
 }
 
-internal sealed class Worker(Store store, PluginRegistry plugins, WorkerOptions options)
+internal sealed class Worker(Store store, WorkerOptions options, ILogger logger, ComponentSupervisor supervisor)
 {
-    private sealed record Active(int Slot, JobLease Lease, CancellationTokenSource Cancellation, Task<AttemptResult> Task);
-
-    internal async Task RunAsync(CancellationToken stopping)
+    // Only dispatch assigns a slot, and only settlement frees it after SQL acknowledges its result.
+    private sealed class Slot(int index)
     {
-        var stopwatch = Stopwatch.StartNew();
-        var runners = Enumerable.Range(0, options.Slots)
-            .Select(_ => new Runner(store, options.Id, options.PageSize)).ToArray();
-        var active = new Dictionary<long, Active>();
-        var slots = new Queue<int>(Enumerable.Range(0, options.Slots));
-        var wake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+        internal int Index { get; } = index;
+        internal readonly Channel<bool> Wake = Signal();
+        internal volatile Assignment? Current;
+        internal volatile bool Available;
+        internal bool Warmed;
+    }
+
+    private sealed class Assignment(JobLease lease) : IDisposable
+    {
+        internal JobLease Lease { get; } = lease;
+        internal readonly CancellationTokenSource Cancellation = new();
+        internal readonly TaskCompletionSource<AttemptResult> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal void Revoke()
         {
-            SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite
-        });
-
-        void Wake() => wake.Writer.TryWrite(true);
-        using var stopRegistration = stopping.Register(Wake);
-        var nextPoll = 0L;
-        var nextSweep = 0L;
-        var nextRenew = long.MaxValue;
-        var noWorkDelay = options.MinPollMs;
-        var databaseDelay = 250;
-        var flushAt = long.MaxValue;
-        var stopAt = long.MaxValue;
-        var renewEveryMs = options.LeaseSeconds * 1000L / 3;
-
-        Console.Error.WriteLine($"Worker {options.Id} started with {options.Slots} slots");
-        try
-        {
-            while (true)
+            lock (Cancellation)
             {
-                var now = stopwatch.ElapsedMilliseconds;
-                if (stopping.IsCancellationRequested)
-                {
-                    if (stopAt == long.MaxValue)
-                    {
-                        stopAt = now + options.GraceSeconds * 1000L;
-                        foreach (var runner in runners)
-                            runner.RequestStop();
-                    }
-                    if (active.Count == 0 || now >= stopAt)
-                        break;
-                }
-
-                try
-                {
-                    if (active.Count != 0 && now >= nextRenew)
-                    {
-                        var renewed = await store.RenewAsync(active.Values.Select(item => item.Lease), options.LeaseSeconds);
-                        foreach (var item in active.Values.Where(item => !renewed.Contains(item.Lease.Id)).ToArray())
-                        {
-                            await CancelAsync(item);
-                            Release(item);
-                        }
-                        nextRenew = stopwatch.ElapsedMilliseconds + renewEveryMs;
-                        nextPoll = now;
-                    }
-
-                    var finished = active.Values.Where(item => item.Task.IsCompleted).ToArray();
-                    if (finished.Length > 0 && flushAt == long.MaxValue)
-                        flushAt = now + 25;
-                    if (finished.Length > 0 && (now >= flushAt || finished.Length == active.Count || stopping.IsCancellationRequested))
-                    {
-                        await FlushAsync(finished);
-                        flushAt = long.MaxValue;
-                        nextPoll = now;
-                    }
-                    else if (finished.Length == 0)
-                        flushAt = long.MaxValue;
-
-                    if (!stopping.IsCancellationRequested && slots.Count > 0 && now >= nextPoll)
-                    {
-                        var performSweep = now >= nextSweep;
-                        var (queued, leases) = await store.PollAsync(slots.Count, options.Id, options.LeaseSeconds, performSweep);
-                        if (performSweep)
-                            nextSweep = now + options.SweepSeconds * 1000L + Random.Shared.Next(250);
-                        if (active.Count == 0 && leases.Length > 0)
-                            nextRenew = stopwatch.ElapsedMilliseconds + renewEveryMs;
-                        if (stopping.IsCancellationRequested)
-                        {
-                            if (leases.Length > 0)
-                                await store.SettleAsync(leases.Select(lease => new Settlement(lease, AttemptResult.Abandoned)).ToArray());
-                            continue;
-                        }
-                        foreach (var lease in leases)
-                        {
-                            var slot = slots.Dequeue();
-                            var cancellation = new CancellationTokenSource();
-                            var task = runners[slot].RunAsync(lease, cancellation.Token);
-                            active.Add(lease.Id, new(slot, lease, cancellation, task));
-                            _ = task.ContinueWith(_ => Wake(), CancellationToken.None,
-                                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                        }
-                        if (queued.Length > 0)
-                        {
-                            var keys = queued.SelectMany(Workflow.ConfigurationKeys).Distinct(StringComparer.Ordinal).ToArray();
-                            var configurations = await store.ReadConfigurationsAsync(keys);
-                            await store.IngestAsync(queued.Select(item => Workflow.Prepare(item, configurations, plugins)).ToArray());
-                        }
-
-                        if (leases.Length > 0 || queued.Length > 0)
-                        {
-                            noWorkDelay = options.MinPollMs;
-                            nextPoll = stopwatch.ElapsedMilliseconds + (queued.Length > 0 ? 25 : noWorkDelay);
-                        }
-                        else
-                        {
-                            nextPoll = stopwatch.ElapsedMilliseconds + noWorkDelay + Random.Shared.Next(noWorkDelay / 5 + 1);
-                            noWorkDelay = Math.Min(options.MaxPollMs, noWorkDelay * 2);
-                        }
-                    }
-                    else if (!stopping.IsCancellationRequested && now >= nextSweep)
-                    {
-                        await store.ReapAsync();
-                        nextSweep = stopwatch.ElapsedMilliseconds + options.SweepSeconds * 1000L + Random.Shared.Next(250);
-                    }
-                    databaseDelay = 250;
-                }
-                catch (Exception ex) when (ex is SqlException or TimeoutException)
-                {
-                    Console.Error.WriteLine($"Batch database operation failed for {options.Id}: {Protocol.Error(ex)}");
-                    var wait = Math.Min(databaseDelay + Random.Shared.Next(125),
-                        Math.Max(0L, stopAt - stopwatch.ElapsedMilliseconds));
-                    await Task.Delay(TimeSpan.FromMilliseconds(wait));
-                    databaseDelay = Math.Min(databaseDelay * 2, 4000);
-                    continue;
-                }
-
-                now = stopwatch.ElapsedMilliseconds;
-                var due = Math.Min(stopAt, flushAt);
-                if (active.Count > 0)
-                    due = Math.Min(due, nextRenew);
-                if (!stopping.IsCancellationRequested)
-                {
-                    due = Math.Min(due, nextSweep);
-                    if (slots.Count > 0)
-                        due = Math.Min(due, nextPoll);
-                }
-
-                if (due > now)
-                {
-                    using var wakeAfter = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Min(due - now, 60_000)));
-                    try { await wake.Reader.ReadAsync(wakeAfter.Token); }
-                    catch (OperationCanceledException) when (wakeAfter.IsCancellationRequested) { }
-                }
-            }
-        }
-        finally
-        {
-            try
-            {
-                await Task.WhenAll(active.Values.Select(CancelAsync));
-                // Preserve completed results and return interrupted leases without charging a business retry.
-                while (active.Count > 0)
-                    await FlushAsync(active.Values.ToArray());
-            }
-            catch (Exception ex) when (ex is SqlException or TimeoutException)
-            {
-                Console.Error.WriteLine($"Shutdown settlement deferred to lease recovery: {Protocol.Error(ex)}");
-            }
-            finally
-            {
-                foreach (var item in active.Values)
-                    item.Cancellation.Dispose();
-                await Task.WhenAll(runners.Select(runner => runner.DisposeAsync().AsTask()));
+                if (!Result.Task.IsCompleted)
+                    Cancellation.Cancel();
             }
         }
 
-        async Task FlushAsync(Active[] completed)
+        public void Dispose()
         {
-            var results = new List<Settlement>();
-            var budget = 8 * 1024 * 1024;
-            foreach (var item in completed)
-            {
-                var result = item.Task.IsCanceled ? AttemptResult.Abandoned : await item.Task;
-                var bytes = EstimateResultSize(result);
-                if (results.Count > 0 && bytes > budget)
-                    break;
-                budget -= bytes;
-                results.Add(new(item.Lease, result));
-            }
-            await store.SettleAsync([.. results]);
-            foreach (var item in completed.Take(results.Count))
-                Release(item);
-        }
-
-        void Release(Active item)
-        {
-            active.Remove(item.Lease.Id);
-            slots.Enqueue(item.Slot);
-            item.Cancellation.Dispose();
+            lock (Cancellation) Cancellation.Dispose();
         }
     }
 
-    private static async Task CancelAsync(Active item)
+    private readonly Slot[] slots = Enumerable.Range(0, options.Slots).Select(i => new Slot(i)).ToArray();
+    private readonly Channel<bool> dispatch = Signal();
+    private readonly Channel<bool> settlement = Signal();
+    private readonly Channel<bool> intake = Signal();
+    private QueuedSubmission[]? queued;
+    private PluginRegistry? plugins;
+
+    private static Channel<bool> Signal() => Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
     {
-        await item.Cancellation.CancelAsync();
-        try { await item.Task; }
-        catch (OperationCanceledException) when (item.Cancellation.IsCancellationRequested) { }
+        SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite
+    });
+
+    internal async Task RunAsync(CancellationToken stopping)
+    {
+        logger.LogInformation("Worker {WorkerId} started with {Slots} slots", options.Id, slots.Length);
+        using var lifetime = new CancellationTokenSource();
+        var executors = slots.Select(slot => supervisor.RunAsync($"runner slot {slot.Index}",
+            ct => RunSlotAsync(slot, stopping, ct), lifetime.Token, stopping)).ToArray();
+        var renew = supervisor.RunAsync("lease renewal", RenewAsync, lifetime.Token);
+        var settle = supervisor.RunAsync("result settlement", SettleAsync, lifetime.Token);
+
+        try
+        {
+            await Task.WhenAll(
+                supervisor.RunAsync("dispatcher", DispatchAsync, stopping),
+                supervisor.RunAsync("submission intake", IntakeAsync, stopping),
+                supervisor.RunAsync("lease sweep", SweepAsync, stopping));
+        }
+        finally
+        {
+            var remaining = Outstanding();
+            try
+            {
+                await Task.WhenAll(remaining.Select(a => a.Result.Task))
+                    .WaitAsync(TimeSpan.FromSeconds(options.GraceSeconds));
+            }
+            catch (TimeoutException)
+            {
+                foreach (var item in remaining) item.Revoke();
+            }
+
+            await lifetime.CancelAsync();
+            await Task.WhenAll(executors.Append(renew).Append(settle));
+            foreach (var item in Outstanding())
+                item.Result.TrySetResult(AttemptResult.Abandoned);
+            try
+            {
+                while (await FlushAsync()) { }
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Final settlement failed on {WorkerId}. SQL lease recovery will reclaim outstanding work.", options.Id);
+            }
+            finally
+            {
+                foreach (var item in Outstanding()) item.Dispose();
+            }
+        }
+    }
+
+    private async Task DispatchAsync(CancellationToken ct)
+    {
+        var delay = options.MinPollMs;
+        while (!ct.IsCancellationRequested)
+        {
+            var free = slots.Where(slot => slot.Available && slot.Current is null).ToArray();
+            if (free.Length == 0 || Volatile.Read(ref plugins) is null)
+            {
+                await dispatch.Reader.ReadAsync(ct);
+                continue;
+            }
+
+            // Allow an in-flight claim to return its lease tokens, including during shutdown.
+            var (submissions, leases) = await store.PollAsync(free.Length, options.Id, options.LeaseSeconds,
+                Volatile.Read(ref queued) is null);
+            // A delayed heartbeat can allow this node to reclaim its own expired job in another slot.
+            // Stop the old attempt before publishing the replacement. SQL fences settlement by lease token.
+            if (leases.Length > 0)
+            {
+                var claimed = leases.Select(job => job.Id).ToHashSet();
+                foreach (var previous in Outstanding())
+                    if (claimed.Contains(previous.Lease.Id)) previous.Revoke();
+            }
+            for (var i = 0; i < leases.Length; i++)
+            {
+                var work = new Assignment(leases[i]);
+                if (ct.IsCancellationRequested || !free[i].Available)
+                    work.Result.SetResult(AttemptResult.Abandoned);
+                free[i].Current = work;
+                if (work.Result.Task.IsCompleted) settlement.Writer.TryWrite(true);
+                free[i].Wake.Writer.TryWrite(true);
+            }
+            if (ct.IsCancellationRequested)
+            {
+                settlement.Writer.TryWrite(true);
+                return;
+            }
+            if (submissions.Length > 0)
+            {
+                Volatile.Write(ref queued, submissions);
+                intake.Writer.TryWrite(true);
+            }
+            if (leases.Length > 0 || submissions.Length > 0)
+            {
+                delay = options.MinPollMs;
+                continue;
+            }
+
+            using var nextPoll = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            nextPoll.CancelAfter(delay + Random.Shared.Next(delay / 5 + 1));
+            try { await dispatch.Reader.ReadAsync(nextPoll.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            delay = Math.Min(delay * 2, options.MaxPollMs);
+        }
+    }
+
+    private async Task IntakeAsync(CancellationToken ct)
+    {
+        if (plugins is null)
+        {
+            Volatile.Write(ref plugins, new PluginRegistry());
+            dispatch.Writer.TryWrite(true);
+        }
+        while (!ct.IsCancellationRequested)
+        {
+            var batch = Volatile.Read(ref queued);
+            if (batch is null)
+            {
+                await intake.Reader.ReadAsync(ct);
+                continue;
+            }
+            var keys = batch.SelectMany(Workflow.ConfigurationKeys).Distinct(StringComparer.Ordinal).ToArray();
+            var configs = await store.ReadConfigurationsAsync(keys, ct);
+            await store.IngestAsync(batch.Select(item => Workflow.Prepare(item, configs, plugins)).ToArray(), ct);
+            Volatile.Write(ref queued, null);
+            dispatch.Writer.TryWrite(true);
+        }
+    }
+
+    private async Task RenewAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            var batch = Outstanding();
+            if (batch.Length > 0)
+            {
+                var owned = await store.RenewAsync(batch.Select(item => item.Lease), options.LeaseSeconds);
+                foreach (var item in batch)
+                    if (!owned.Contains(item.Lease.Id)) item.Revoke();
+            }
+            await Task.Delay(TimeSpan.FromSeconds(options.LeaseSeconds / 3.0), ct);
+        }
+    }
+
+    private async Task SweepAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            await store.ReapAsync();
+            await Task.Delay(options.SweepSeconds * 1000 + Random.Shared.Next(250), ct);
+        }
+    }
+
+    private Assignment[] Outstanding() => slots.Select(slot => slot.Current).OfType<Assignment>().ToArray();
+
+    private async Task RunSlotAsync(Slot slot, CancellationToken stopping, CancellationToken ct)
+    {
+        await using var runner = new Runner(store, options.Id, options.PageSize, slot.Index, () => slot.Wake.Writer.TryWrite(true), logger);
+        try
+        {
+            if (slot.Warmed && !stopping.IsCancellationRequested) runner.Start();
+            slot.Available = true;
+            dispatch.Writer.TryWrite(true);
+            while (!ct.IsCancellationRequested)
+            {
+                runner.CheckForExit();
+                var item = slot.Current;
+                if (item is null || item.Result.Task.IsCompleted)
+                {
+                    await slot.Wake.Reader.ReadAsync(ct);
+                    continue;
+                }
+
+                slot.Warmed = true;
+                try
+                {
+                    var result = stopping.IsCancellationRequested ? AttemptResult.Abandoned :
+                        await runner.RunAsync(item.Lease, item.Cancellation.Token, stopping);
+                    item.Result.TrySetResult(result);
+                }
+                catch (OperationCanceledException) when (item.Cancellation.IsCancellationRequested)
+                {
+                    item.Result.TrySetResult(AttemptResult.Abandoned);
+                }
+                catch (Exception ex)
+                {
+                    slot.Available = false;
+                    item.Result.TrySetResult(AttemptResult.Failure(Protocol.Error(ex)));
+                    throw new IOException($"Runner failed during {item.Lease.Kind} job {item.Lease.Id} in run {item.Lease.RunId}", ex);
+                }
+                finally { settlement.Writer.TryWrite(true); }
+            }
+        }
+        finally { slot.Available = false; }
+    }
+
+    private async Task SettleAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            // Inspect retained completions on every restart, even if the wake signal was already consumed.
+            if (await FlushAsync()) continue;
+            await settlement.Reader.ReadAsync(ct);
+            if (slots.Any(slot => slot.Current?.Result.Task.IsCompleted == false))
+                await Task.Delay(25, ct);
+        }
+    }
+
+    private async Task<bool> FlushAsync()
+    {
+        var completed = new List<(Slot Slot, Assignment Work)>();
+        var results = new List<Settlement>();
+        var budget = 8 * 1024 * 1024;
+        foreach (var slot in slots)
+        {
+            var work = slot.Current;
+            if (work is null || !work.Result.Task.IsCompletedSuccessfully) continue;
+            var result = await work.Result.Task;
+            var bytes = EstimateResultSize(result);
+            if (results.Count > 0 && bytes > budget) break;
+            budget -= bytes;
+            results.Add(new(work.Lease, result));
+            completed.Add((slot, work));
+        }
+        if (results.Count == 0) return false;
+        await store.SettleAsync([.. results]);
+        foreach (var (slot, work) in completed)
+        {
+            slot.Current = null;
+            work.Dispose();
+        }
+        dispatch.Writer.TryWrite(true);
+        return true;
     }
 
     private static int EstimateResultSize(AttemptResult result) =>

@@ -58,7 +58,6 @@ services:
       migrate:
         condition: service_completed_successfully
     init: true
-    restart: unless-stopped
     stop_grace_period: 45s
 
 volumes:

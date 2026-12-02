@@ -197,8 +197,10 @@ internal static partial class BusinessHost
     {
         if (allowInvalid && exception is BusinessInvalidException)
             return new("Invalid", Error: Protocol.Error(exception));
+        var detail = exception.ToString();
         return AttemptResult.Failure(Protocol.Error(exception),
-            exception is not (PermanentProcessException or InvalidDataException or JsonException or TimeoutException or SqlException { Number: -2 }));
+            exception is not (PermanentProcessException or InvalidDataException or JsonException or TimeoutException or SqlException { Number: -2 }))
+            with { ExceptionDetail = detail.Length <= 8192 ? detail : detail[..8192] };
     }
 
     private sealed class SharedProxy(TextReader input, TextWriter output) : ISharedData, IDisposable

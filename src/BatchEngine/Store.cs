@@ -61,23 +61,22 @@ internal sealed partial class Store
     }
 
     internal async Task<(QueuedSubmission[] Queued, JobLease[] Claims)> PollAsync(
-        int limit, string workerId, int leaseSeconds, bool reap, CancellationToken ct = default)
+        int limit, string workerId, int leaseSeconds, bool readSubmissions, CancellationToken ct = default)
     {
         await using var connection = await OpenAsync(ct);
         await using var command = new SqlCommand("""
             SET NOCOUNT ON;
-            IF @Reap = 1 EXEC batch.Reap @Limit = 128;
             SELECT TOP (2) Id,
                 CASE WHEN DATALENGTH(DefinitionJson) <= 4194304 THEN DefinitionJson END,
                 CASE WHEN DATALENGTH(InputJson) <= 4194304 THEN InputJson END,
                 CONVERT(bit, CASE WHEN GroupKey IS NULL THEN 0 ELSE 1 END), SelectedProcessKeysJson
             FROM batch.Submission WITH (READPAST, READCOMMITTEDLOCK)
-            WHERE Status = 'Queued' ORDER BY SubmittedAt, Id;
+            WHERE @ReadSubmissions = 1 AND Status = 'Queued' ORDER BY SubmittedAt, Id;
             EXEC batch.Claim @Limit, @WorkerId, @LeaseSeconds;
             """, connection) { CommandTimeout = 5 };
         command.Parameters.Add("@Limit", SqlDbType.Int).Value = limit;
         command.Parameters.Add("@LeaseSeconds", SqlDbType.Int).Value = leaseSeconds;
-        command.Parameters.Add("@Reap", SqlDbType.Bit).Value = reap;
+        command.Parameters.Add("@ReadSubmissions", SqlDbType.Bit).Value = readSubmissions;
         AddText(command, "@WorkerId", workerId, 128);
 
         var queued = new List<QueuedSubmission>();

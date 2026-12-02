@@ -27,7 +27,9 @@ Use the demo credentials and certificate settings for local Compose runs. For a 
 
 ## Worker service and recovery
 
-The `worker` command runs a .NET 10 hosted background service. An unexpected exception in the scheduling loop starts another worker loop after five seconds. The host creates a fresh business runner when a child exits. Configure a service manager on each machine so a crash of the host executable also restarts it. Docker Compose sets `restart: unless-stopped` on the worker service.
+The `worker` command runs a .NET 10 hosted background service. The dispatcher, submission intake, lease renewal, result settlement, lease sweep and each execution slot have independent supervisors inside the service. A supervisor logs the component name, worker ID and exception with its stack trace, then restarts that component with a delay starting at 250 ms and capped at five seconds. Healthy slots keep running during recovery.
+
+Each execution slot starts its business runner on first use. If that runner exits unexpectedly, the slot launches a replacement, including when it was idle. An interrupted job follows its SQL attempt limit and keeps its idempotency key. A settlement failure retains completed results for another write while lease renewal continues. The service respects an intentional stop. Other nodes can recover expired leases if the host process itself terminates.
 
 **Linux with systemd.** Publish the worker to the target machine's `/opt/batch-engine` directory. Put `BATCH_SQL_CONNECTION` and any plugin settings in `/etc/batch-engine.env`. Install the supplied unit under `/etc/systemd/system/` and enable it. [Systemd unit](deploy/batch-engine.service)
 
@@ -40,10 +42,10 @@ sudo systemctl enable --now batch-engine
 
 ~~~bat
 sc.exe create BatchEngine binPath= "C:\BatchEngine\BatchEngine.exe worker" start= auto
-sc.exe failure BatchEngine reset= 86400 actions= restart/5000/restart/5000/restart/5000
-sc.exe failureflag BatchEngine 1
 sc.exe start BatchEngine
 ~~~
+
+Installations that used the earlier Windows recovery commands retain those settings. To clear them, select **Take No Action** for each failure on the service’s **Recovery** tab. Engine component recovery is configured in the worker code.
 
 On a service stop the worker stops claiming jobs and signals cancellation to active business handlers. They have `BATCH_GRACE_SECONDS` (default 15) to return or unwind. The worker saves completed results, terminates any remaining runners after the grace period and returns interrupted jobs to SQL. If the machine or database is unavailable, another worker recovers outstanding leases after expiry. An intentional service stop leaves work eligible on other nodes. Set the service manager's shutdown allowance above the configured grace period to allow time for SQL settlement.
 
@@ -300,7 +302,7 @@ The engine batches claims, renewals, and settlements, uses filtered queue indexe
 
 ## Verification
 
-The integration executable starts two independent workers, loads a separate business plugin assembly, and submits work both directly to SQL Server and through the group API. It checks selected-process hierarchy, cross-run scheduling and timeouts, hierarchy editing and snapshots, group hooks, fetch rollback and recovery, editable process configurations, parallel result-set volumes, live task and record counts, tree order, cross-worker task execution, staged fetches, both business outcomes, retries, task hooks, permanent failures, hard timeouts and recovery after a worker crash.
+The integration executable starts two independent workers, loads a separate business plugin assembly, and submits work both directly to SQL Server and through the group API. It checks selected-process hierarchy, cross-run scheduling and timeouts, hierarchy editing and snapshots, group hooks, fetch rollback and recovery, editable process configurations, parallel result-set volumes, live task and record counts, tree order, cross-worker task execution, staged fetches, both business outcomes, retries, task hooks, permanent failures, hard timeouts and recovery after a worker crash. It also kills a runner during execution and when idle, blocks result settlement across a full lease period and checks that the same service process recovers each component while a sibling task continues.
 
 ~~~sh
 export BATCH_TEST_SQL_CONNECTION='<disposable-sql-server-database-connection-string>'

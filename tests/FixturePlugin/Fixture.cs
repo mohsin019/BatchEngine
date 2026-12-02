@@ -65,6 +65,14 @@ public sealed class Fixture : IBatchProcess
             return TaskResult.Invalid("Invalid before stop");
         if (mode == "resume-task" && record.GetInt32() == 2 && context.Attempt == 1)
             throw new PermanentProcessException("Stop this task once");
+        if (mode == "component-recovery")
+        {
+            await context.Shared.PutAsync($"runner.{context.RecordKey}.{context.Attempt}",
+                JsonSerializer.SerializeToElement(Environment.ProcessId), cancellationToken: ct);
+            while (await context.Shared.GetAsync($"release.{context.RecordKey}", ct) is null)
+                await Task.Delay(100, ct);
+            return TaskResult.Success(JsonSerializer.SerializeToElement(Environment.ProcessId));
+        }
         if (mode == "service-stop" && context.Attempt == 1)
         {
             await context.Shared.PutAsync("shutdown.entered", JsonSerializer.SerializeToElement(Environment.ProcessId),

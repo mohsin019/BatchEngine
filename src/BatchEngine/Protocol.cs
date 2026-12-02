@@ -68,6 +68,9 @@ internal sealed record AttemptResult(
     string Status, bool Retryable = false, string? OutputJson = null, string? Error = null,
     IReadOnlyList<FetchedRecord>? Records = null, string? NextCursor = null)
 {
+    // Sent only to the worker logger. Settlement keeps the bounded business error in SQL.
+    public string? ExceptionDetail { get; init; }
+
     internal static AttemptResult Abandoned => new("Released");
     internal static AttemptResult TimedOut => Failure("Attempt timed out", retryable: false);
 

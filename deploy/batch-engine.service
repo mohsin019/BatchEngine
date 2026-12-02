@@ -9,8 +9,6 @@ DynamicUser=yes
 WorkingDirectory=/opt/batch-engine
 ExecStart=/usr/bin/dotnet /opt/batch-engine/BatchEngine.dll worker
 EnvironmentFile=/etc/batch-engine.env
-Restart=always
-RestartSec=5
 KillMode=mixed
 TimeoutStopSec=160
 

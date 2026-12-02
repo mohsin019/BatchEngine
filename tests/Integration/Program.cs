@@ -28,6 +28,7 @@ try
 
     await StopWorkersAsync();
     await SupervisorAsync();
+    await ComponentRecoveryAsync();
     await ServiceShutdownAsync("service-stop");
     await ServiceShutdownAsync("crash");
     await CrashRecoveryAsync();
@@ -637,7 +638,7 @@ async Task SupervisorAsync()
         var restarting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         service.OutputDataReceived += (_, line) =>
         {
-            if (line.Data?.Contains("exited unexpectedly", StringComparison.Ordinal) == true)
+            if (line.Data?.Contains("Component submission intake exited unexpectedly", StringComparison.Ordinal) == true)
                 restarting.TrySetResult();
         };
         service.Start();
@@ -656,7 +657,77 @@ async Task SupervisorAsync()
         }
     }
     finally { directory.Delete(recursive: true); }
-    Console.WriteLine("Passed automatic worker restart after a startup exception.");
+    Console.WriteLine("Passed in-service submission intake restart after plugin initialization failed.");
+}
+
+async Task ComponentRecoveryAsync()
+{
+    var start = StartInfo("worker");
+    start.Environment["BATCH_SLOTS"] = "2";
+    start.Environment["BATCH_NODE_NAME"] = "component-test";
+    start.RedirectStandardOutput = true;
+    using var service = new Process { StartInfo = start };
+    var messages = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    service.OutputDataReceived += (_, line) => { if (line.Data is { } text) messages.Enqueue(text); };
+    service.Start();
+    service.BeginOutputReadLine();
+    try
+    {
+        var run = await SubmitAsync(Group("root", "serial", Step("work", 2, maxParallel: 2, mode: "component-recovery", timeout: 90)));
+        await WaitAsync(async () => await QueryAsync<int>(
+            "SELECT COUNT(*) FROM batch.SharedData WHERE RunId=@Run AND [Key] IN ('runner.0.1','runner.1.1')", run) == 2);
+        var firstPid = await QueryAsync<int>("SELECT CONVERT(int, ValueJson) FROM batch.SharedData WHERE RunId=@Run AND [Key]='runner.0.1'", run);
+        var healthyPid = await QueryAsync<int>("SELECT CONVERT(int, ValueJson) FROM batch.SharedData WHERE RunId=@Run AND [Key]='runner.1.1'", run);
+        using var first = Process.GetProcessById(firstPid);
+        using var healthy = Process.GetProcessById(healthyPid);
+        first.Kill();
+        await WaitAsync(async () => await QueryAsync<int>(
+            "SELECT COUNT(*) FROM batch.SharedData WHERE RunId=@Run AND [Key]='runner.0.2' AND CONVERT(int,ValueJson) <> " +
+            "(SELECT CONVERT(int,ValueJson) FROM batch.SharedData WHERE RunId=@Run AND [Key]='runner.0.1')", run) == 1);
+        Equal(true, messages.Any(m => m.Contains("Component runner slot", StringComparison.Ordinal)), "runner failure was logged");
+
+        // Block this run's settlement across an entire lease; renewal and the healthy slot must remain live.
+        await using (var blocker = new SqlConnection(dsn))
+        {
+            await blocker.OpenAsync();
+            await using var transaction = (SqlTransaction)await blocker.BeginTransactionAsync();
+            await using var command = new SqlCommand("""
+                DECLARE @resource nvarchar(255) = CONCAT(N'batch.run.', CONVERT(nvarchar(36), @Run)), @rc int;
+                EXEC @rc = sys.sp_getapplock @Resource=@resource, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=5000;
+                SELECT @rc;
+                """, blocker, transaction);
+            command.Parameters.Add("@Run", SqlDbType.UniqueIdentifier).Value = run;
+            Equal(true, (int)(await command.ExecuteScalarAsync())! >= 0, "acquired test settlement lock");
+            const string expiry = """
+                SELECT MIN(DATEDIFF_BIG(millisecond, '20250101', j.LeaseUntil)) FROM batch.Job j JOIN batch.Node n ON n.Id=j.NodeId
+                WHERE n.RunId=@Run AND j.Status='Running' AND j.Kind='Task'
+                """;
+            var initialExpiry = await QueryAsync<long>(expiry, run);
+            await QueryAsync<int>("INSERT batch.SharedData(RunId,[Key],ValueJson,Version) VALUES(@Run,'release.0','true',1); SELECT 1", run);
+            await WaitAsync(async () => messages.Any(m => m.Contains("Component result settlement exited unexpectedly", StringComparison.Ordinal))
+                && await QueryAsync<long>(expiry, run) >= initialExpiry + 6000);
+            await transaction.CommitAsync();
+        }
+        await QueryAsync<int>("INSERT batch.SharedData(RunId,[Key],ValueJson,Version) VALUES(@Run,'release.1','true',1); SELECT 1", run);
+        await ExpectStatusAsync(run, "Success");
+        Equal(1, await QueryAsync<int>("SELECT Attempts FROM batch.TaskStatus WHERE RunId=@Run AND RecordKey='1'", run),
+            "healthy task remained on its original attempt");
+        Equal(2, await QueryAsync<int>("SELECT Attempts FROM batch.TaskStatus WHERE RunId=@Run AND RecordKey='0'", run),
+            "settlement retried the saved result without executing business logic again");
+        Equal(1, await QueryAsync<int>("SELECT COUNT(DISTINCT WorkerId) FROM batch.TaskStatus WHERE RunId=@Run", run),
+            "one worker instance handled both tasks");
+        Equal(false, healthy.HasExited, "sibling runner survived both faults");
+        var starts = messages.Count(m => m.Contains("Started business runner", StringComparison.Ordinal));
+        healthy.Kill();
+        await WaitAsync(() => Task.FromResult(messages.Count(m => m.Contains("Started business runner", StringComparison.Ordinal)) > starts));
+        Equal(false, service.HasExited, "an idle slot was replaced without restarting the service");
+    }
+    finally
+    {
+        if (!service.HasExited) service.Kill(entireProcessTree: true);
+        await service.WaitForExitAsync();
+    }
+    Console.WriteLine("Passed independent runner and settlement restarts, uninterrupted lease renewal, and idle runner replacement.");
 }
 
 async Task ServiceShutdownAsync(string mode)

@@ -2,18 +2,18 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Text.Json;
-using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
 namespace BatchEngine;
 
-internal sealed class Runner(Store store, string workerId, int pageSize) : IAsyncDisposable
+internal sealed class Runner(Store store, string workerId, int pageSize, int slot, Action wake, ILogger logger) : IAsyncDisposable
 {
     private Process? process;
     private AnonymousPipeServerStream? shutdownPipe;
 
-    internal void RequestStop() => Interlocked.Exchange(ref shutdownPipe, null)?.Dispose();
+    private void RequestStop() => Interlocked.Exchange(ref shutdownPipe, null)?.Dispose();
 
-    internal async Task<AttemptResult> RunAsync(JobLease job, CancellationToken ct)
+    internal async Task<AttemptResult> RunAsync(JobLease job, CancellationToken ct, CancellationToken stopping)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (job.AttemptTimeout is { } limit)
@@ -21,7 +21,8 @@ internal sealed class Runner(Store store, string workerId, int pageSize) : IAsyn
         var deadline = timeout.Token;
         try
         {
-            var child = GetProcess();
+            var child = Start();
+            using var shutdown = stopping.Register(RequestStop);
             await SendAsync(child, new RunnerRequest(job, pageSize, workerId), deadline);
             while (true)
             {
@@ -32,6 +33,9 @@ internal sealed class Runner(Store store, string workerId, int pageSize) : IAsyn
                 if (message is { Type: "result", Result: { } outcome })
                 {
                     deadline.ThrowIfCancellationRequested();
+                    if (outcome.Status == "Failed")
+                        logger.LogWarning("Business {Stage} failed for run {RunId}, job {JobId}, attempt {Attempt}: {Reason}",
+                            job.Kind, job.RunId, job.Id, job.Attempts, outcome.ExceptionDetail ?? outcome.Error);
                     return outcome;
                 }
                 if (message is not { Type: "shared", Shared: { } request })
@@ -39,8 +43,9 @@ internal sealed class Runner(Store store, string workerId, int pageSize) : IAsyn
 
                 SharedReply reply;
                 try { reply = await store.ShareAsync(job, request, deadline); }
-                catch (Exception ex) when (ex is SqlException or TimeoutException)
+                catch (Exception ex) when (!deadline.IsCancellationRequested)
                 {
+                    logger.LogError(ex, "Shared-data operation failed for run {RunId}, job {JobId}", job.RunId, job.Id);
                     reply = new(Error: "The shared SQL Server store is temporarily unavailable");
                 }
                 await SendAsync(child, reply, deadline);
@@ -54,23 +59,29 @@ internal sealed class Runner(Store store, string workerId, int pageSize) : IAsyn
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
             await StopAsync(force: true);
+            logger.LogWarning("Business {Stage} timed out for run {RunId}, job {JobId}, attempt {Attempt}",
+                job.Kind, job.RunId, job.Id, job.Attempts);
             return AttemptResult.TimedOut;
         }
-        catch (Exception ex)
+        catch
         {
             await StopAsync(force: true);
-            return AttemptResult.Failure(Protocol.Error(ex));
+            throw;
         }
     }
 
-    private Process GetProcess()
+    internal void CheckForExit()
     {
-        if (process is { HasExited: false })
+        if (process is { HasExited: true } exited)
+            throw new IOException($"Business runner {exited.Id} exited with code {exited.ExitCode}");
+    }
+
+    internal Process Start()
+    {
+        CheckForExit();
+        if (process is not null)
             return process;
 
-        RequestStop();
-        process?.Dispose();
-        process = null;
         var path = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot locate the worker executable");
         var start = new ProcessStartInfo(path)
         {
@@ -89,7 +100,10 @@ internal sealed class Runner(Store store, string workerId, int pageSize) : IAsyn
         // The runner uses the worker's fenced shared-data interface.
         start.Environment.Remove("BATCH_SQL_CONNECTION");
         process = Process.Start(start) ?? throw new IOException("Could not start a business runner");
+        process.Exited += (_, _) => wake();
+        process.EnableRaisingEvents = true;
         shutdownPipe.DisposeLocalCopyOfClientHandle();
+        logger.LogInformation("Started business runner {RunnerPid} in slot {Slot} on {WorkerId}", process.Id, slot, workerId);
         return process;
     }
 
@@ -113,10 +127,17 @@ internal sealed class Runner(Store store, string workerId, int pageSize) : IAsyn
             {
                 if (!force && !child.HasExited)
                 {
-                    child.StandardInput.Close();
                     using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    try { await child.WaitForExitAsync(grace.Token); }
+                    try
+                    {
+                        child.StandardInput.Close();
+                        await child.WaitForExitAsync(grace.Token);
+                    }
                     catch (OperationCanceledException) when (grace.IsCancellationRequested) { }
+                    catch (IOException ex)
+                    {
+                        logger.LogWarning(ex, "Could not close runner {RunnerPid} in slot {Slot} on {WorkerId}", child.Id, slot, workerId);
+                    }
                 }
                 if (!child.HasExited)
                     child.Kill(entireProcessTree: true);

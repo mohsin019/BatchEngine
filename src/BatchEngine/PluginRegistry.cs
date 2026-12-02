@@ -12,10 +12,22 @@ internal sealed class PluginRegistry
     {
         Register(typeof(PluginRegistry).Assembly);
         var paths = Environment.GetEnvironmentVariable("BATCH_PLUGIN_PATHS") ?? "";
-        foreach (var path in paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        var loaded = new List<PluginLoadContext>();
+        try
         {
-            var fullPath = Path.GetFullPath(path);
-            Register(new PluginLoadContext(fullPath).LoadFromAssemblyPath(fullPath));
+            foreach (var path in paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var fullPath = Path.GetFullPath(path);
+                var context = new PluginLoadContext(fullPath, new AssemblyDependencyResolver(fullPath));
+                loaded.Add(context);
+                Register(context.LoadFromAssemblyPath(fullPath));
+            }
+        }
+        catch
+        {
+            // Intake can retry registration indefinitely after a deployment error.
+            foreach (var context in loaded) context.Unload();
+            throw;
         }
     }
 
@@ -46,10 +58,9 @@ internal sealed class PluginRegistry
             throw new InvalidOperationException($"Handler '{name}' is registered twice for {contract.Name}");
     }
 
-    private sealed class PluginLoadContext(string mainPath) : AssemblyLoadContext
+    private sealed class PluginLoadContext(string mainPath, AssemblyDependencyResolver resolver)
+        : AssemblyLoadContext(isCollectible: true)
     {
-        private readonly AssemblyDependencyResolver resolver = new(mainPath);
-
         protected override Assembly? Load(AssemblyName name)
         {
             if (name.Name == typeof(IBatchProcess).Assembly.GetName().Name)
